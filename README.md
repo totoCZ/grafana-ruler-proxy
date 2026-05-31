@@ -11,6 +11,11 @@ Grafana's rule editing UI is gated behind Mimir's Ruler API. This proxy sits bet
 
 Rewrite of [lhns/grafana-ruler-proxy](https://github.com/lhns/grafana-ruler-proxy) in Node.js.
 
+<p align="center">
+<img src="contrib/brand.png" width="100%">
+</p>
+
+
 ---
 
 ## How it works
