@@ -43,6 +43,7 @@ Grafana  ──►  grafana-ruler-proxy  ──►  Prometheus  (all metric quer
 | `PROMETHEUS_URL` | ✅        | —        | Prometheus base URL                |
 | `RULES_DIR`      |          | `/rules` | Directory for per-namespace `.yml` files |
 | `PORT`           |          | `8080`   | Port to listen on                  |
+| `DEBUG`          |          | —        | Set to `1` or pass `--debug` to enable request logging |
 
 ## Running
 

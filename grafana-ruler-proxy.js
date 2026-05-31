@@ -19,6 +19,9 @@ const YAML = require("yaml");
 const PORT           = parseInt(process.env.PORT || "8080", 10);
 const PROMETHEUS_URL = process.env.PROMETHEUS_URL;
 const RULES_DIR      = process.env.RULES_DIR || "/rules";
+const DEBUG          = process.env.DEBUG === "1" || process.argv.includes("--debug");
+
+const dbg = DEBUG ? console.log : () => {};
 
 if (!PROMETHEUS_URL) throw new Error("PROMETHEUS_URL is required");
 
@@ -95,7 +98,7 @@ function send(res, status, body, contentType = "application/json") {
 function handleListNamespaces(req, res) {
   const result = readAllNamespaces();
   const payload = YAML.stringify(result);
-  console.log(`[ruler] LIST namespaces → 200, body:\n${payload}`);
+  dbg(`[ruler] LIST namespaces → 200, body:\n${payload}`);
   send(res, 200, payload, "text/yaml");
 }
 
@@ -103,7 +106,7 @@ function handleListNamespaces(req, res) {
 function handleListGroups(req, res, namespace) {
   const groups = readGroups(namespace).map((g) => ({ rules: [], ...g }));
   const payload = YAML.stringify({ groups });
-  console.log(`[ruler] LIST groups ns=${namespace} → 200 (${groups.length} groups)`);
+  dbg(`[ruler] LIST groups ns=${namespace} → 200 (${groups.length} groups)`);
   send(res, 200, payload, "text/yaml");
 }
 
@@ -112,14 +115,14 @@ function handleGetGroup(req, res, namespace, groupName) {
   const group = readGroups(namespace).find((g) => g.name === groupName)
     || { name: groupName, rules: [] };
   const payload = YAML.stringify(group);
-  console.log(`[ruler] GET group ns=${namespace} group=${groupName}`);
+  dbg(`[ruler] GET group ns=${namespace} group=${groupName}`);
   send(res, 200, payload, "text/yaml");
 }
 
 // POST /config/v1/rules/:namespace
 async function handleSetGroup(req, res, namespace) {
   const body = await readBody(req);
-  console.log(`[ruler] SET group ns=${namespace} body:\n${body}`);
+  dbg(`[ruler] SET group ns=${namespace} body:\n${body}`);
   const incoming = YAML.parse(body);
   if (!incoming?.name) return send(res, 400, { error: "missing group name" });
 
@@ -130,13 +133,13 @@ async function handleSetGroup(req, res, namespace) {
   writeGroups(namespace, groups);
 
   reloadPrometheus();
-  console.log(`[ruler] SET group ns=${namespace} group=${incoming.name} → 202`);
+  dbg(`[ruler] SET group ns=${namespace} group=${incoming.name} → 202`);
   send(res, 202, {});
 }
 
 // DELETE /config/v1/rules/:namespace/:groupName
 function handleDeleteGroup(req, res, namespace, groupName) {
-  console.log(`[ruler] DELETE group ns=${namespace} group=${groupName}`);
+  dbg(`[ruler] DELETE group ns=${namespace} group=${groupName}`);
   const groups = readGroups(namespace).filter((g) => g.name !== groupName);
   writeGroups(namespace, groups);
   reloadPrometheus();
@@ -145,7 +148,7 @@ function handleDeleteGroup(req, res, namespace, groupName) {
 
 // DELETE /config/v1/rules/:namespace
 function handleDeleteNamespace(req, res, namespace) {
-  console.log(`[ruler] DELETE namespace ns=${namespace}`);
+  dbg(`[ruler] DELETE namespace ns=${namespace}`);
   writeGroups(namespace, []);
   reloadPrometheus();
   send(res, 202, {});
@@ -159,7 +162,7 @@ const proxy = createProxyMiddleware({
   selfHandleResponse: false,
   on: {
     proxyRes(proxyRes, req, res) {
-      console.log(`[proxy] upstream ${proxyRes.statusCode} ← ${req.method} ${req.url}`);
+      dbg(`[proxy] upstream ${proxyRes.statusCode} ← ${req.method} ${req.url}`);
     },
     error(err, req, res) {
       console.error(`[proxy] error for ${req.method} ${req.url}: ${err.message}`);
@@ -187,7 +190,7 @@ function patchRulesResponse(req, res) {
             g.file = g.file.slice(prefix.length, -4);
         });
       }
-      console.log(`[rules] patched ${Array.isArray(groups) ? groups.length : 0} groups`);
+      dbg(`[rules] patched ${Array.isArray(groups) ? groups.length : 0} groups`);
       send(res, upstream.statusCode || 200, json);
     });
   }).on("error", (e) => {
@@ -228,7 +231,7 @@ const server = http.createServer(async (req, res) => {
   const { method, url } = req;
   const pathname = url.split("?")[0];
 
-  console.log(`[req] ${method} ${url}`);
+  dbg(`[req] ${method} ${url}`);
 
   if (method === "GET" && pathname === "/api/v1/status/buildinfo")
     return patchBuildinfo(req, res);
@@ -240,7 +243,7 @@ const server = http.createServer(async (req, res) => {
   if (m) {
     const namespace = m[2] || undefined;
     const groupName = m[3] || undefined;
-    console.log(`[ruler] matched: namespace=${namespace} group=${groupName}`);
+    dbg(`[ruler] matched: namespace=${namespace} group=${groupName}`);
     try {
       if (method === "GET" && !namespace)               return handleListNamespaces(req, res);
       if (method === "GET" && namespace && !groupName)  return handleListGroups(req, res, namespace);
@@ -254,7 +257,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  console.log(`[proxy] forwarding ${method} ${url} → ${PROMETHEUS_URL}`);
+  dbg(`[proxy] forwarding ${method} ${url} → ${PROMETHEUS_URL}`);
   proxy(req, res, (err) => {
     if (err) {
       console.error("[proxy]", err.message);
