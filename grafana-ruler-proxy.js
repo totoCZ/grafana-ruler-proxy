@@ -2,12 +2,10 @@
 // grafana-ruler-proxy — Node.js rewrite
 //
 // ENV VARS:
-//   PORT               (default: 8080)
-//   PROMETHEUS_URL     e.g. http://prometheus:9090   (required)
-//   RULES_FILE         path to rules YAML file       (required)
-//   RULES_NAMESPACE    namespace shown in Grafana     (default: "prometheus")
-//
-// npm install http-proxy-middleware yaml
+//   PORT           (default: 8080)
+//   PROMETHEUS_URL e.g. http://prometheus:9090  (required)
+//   RULES_DIR      directory for per-namespace rule files (default: /rules)
+//                  each namespace maps to {RULES_DIR}/{namespace}.yml
 
 const http = require("http");
 const https = require("https");
@@ -20,25 +18,46 @@ const YAML = require("yaml");
 
 const PORT           = parseInt(process.env.PORT || "8080", 10);
 const PROMETHEUS_URL = process.env.PROMETHEUS_URL;
-const RULES_FILE     = process.env.RULES_FILE;
-const NAMESPACE      = process.env.RULES_NAMESPACE || "prometheus";
+const RULES_DIR      = process.env.RULES_DIR || "/rules";
 
 if (!PROMETHEUS_URL) throw new Error("PROMETHEUS_URL is required");
-if (!RULES_FILE)     throw new Error("RULES_FILE is required");
 
-// ── YAML file helpers ─────────────────────────────────────────────────────────
+// ── Namespace ↔ file helpers ──────────────────────────────────────────────────
 
-function readGroups() {
-  if (!fs.existsSync(RULES_FILE)) return [];
-  const raw = fs.readFileSync(RULES_FILE, "utf8");
-  const doc = YAML.parse(raw) || {};
+function namespaceFile(namespace) {
+  // Sanitize to safe filename; prevent path traversal
+  const safe = namespace.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return path.join(RULES_DIR, safe + ".yml");
+}
+
+function readGroups(namespace) {
+  const file = namespaceFile(namespace);
+  if (!fs.existsSync(file)) return [];
+  const doc = YAML.parse(fs.readFileSync(file, "utf8")) || {};
   return doc.groups || [];
 }
 
-function writeGroups(groups) {
-  const dir = path.dirname(RULES_FILE);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(RULES_FILE, YAML.stringify({ groups }), "utf8");
+function writeGroups(namespace, groups) {
+  if (!fs.existsSync(RULES_DIR)) fs.mkdirSync(RULES_DIR, { recursive: true });
+  const file = namespaceFile(namespace);
+  if (groups.length === 0) {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  } else {
+    fs.writeFileSync(file, YAML.stringify({ groups }), "utf8");
+  }
+}
+
+function readAllNamespaces() {
+  if (!fs.existsSync(RULES_DIR)) return {};
+  const result = {};
+  for (const f of fs.readdirSync(RULES_DIR)) {
+    if (!f.endsWith(".yml")) continue;
+    const ns = f.slice(0, -4);
+    const doc = YAML.parse(fs.readFileSync(path.join(RULES_DIR, f), "utf8")) || {};
+    const groups = doc.groups || [];
+    if (groups.length > 0) result[ns] = groups;
+  }
+  return result;
 }
 
 // ── Prometheus reload ─────────────────────────────────────────────────────────
@@ -53,7 +72,7 @@ function reloadPrometheus() {
   req.end();
 }
 
-// ── Request body helper ───────────────────────────────────────────────────────
+// ── Request helpers ───────────────────────────────────────────────────────────
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -73,57 +92,42 @@ function send(res, status, body, contentType = "application/json") {
 // ── Ruler API handlers ────────────────────────────────────────────────────────
 
 // GET /config/v1/rules
-// → { <namespace>: [<group>, ...] }  as YAML
-// Return empty map when no groups exist — Grafana assumes every listed namespace
-// has at least one group and will TypeError on groups[0].rules otherwise.
 function handleListNamespaces(req, res) {
-  const groups = readGroups();
-  const result = groups.length > 0 ? { [NAMESPACE]: groups } : {};
+  const result = readAllNamespaces();
   const payload = YAML.stringify(result);
   console.log(`[ruler] LIST namespaces → 200, body:\n${payload}`);
   send(res, 200, payload, "text/yaml");
 }
 
 // GET /config/v1/rules/:namespace
-// → { groups: [<group>, ...] }  as YAML  (Cortex/Mimir spec wraps in {groups:[...]})
 function handleListGroups(req, res, namespace) {
-  if (namespace !== NAMESPACE) {
-    console.log(`[ruler] LIST groups ns=${namespace} (not ours) → 200 empty`);
-    return send(res, 200, YAML.stringify({ groups: [] }), "text/yaml");
-  }
-  const groups = readGroups().map(g => ({ rules: [], ...g }));
+  const groups = readGroups(namespace).map((g) => ({ rules: [], ...g }));
   const payload = YAML.stringify({ groups });
-  console.log(`[ruler] LIST groups ns=${namespace} → 200, body:\n${payload}`);
+  console.log(`[ruler] LIST groups ns=${namespace} → 200 (${groups.length} groups)`);
   send(res, 200, payload, "text/yaml");
 }
 
 // GET /config/v1/rules/:namespace/:groupName
-// → <group>  as YAML
 function handleGetGroup(req, res, namespace, groupName) {
-  const groups = readGroups();
-  const group = groups.find((g) => g.name === groupName)
+  const group = readGroups(namespace).find((g) => g.name === groupName)
     || { name: groupName, rules: [] };
   const payload = YAML.stringify(group);
-  console.log(`[ruler] GET group ns=${namespace} group=${groupName} → 200, body:\n${payload}`);
+  console.log(`[ruler] GET group ns=${namespace} group=${groupName}`);
   send(res, 200, payload, "text/yaml");
 }
 
 // POST /config/v1/rules/:namespace
 async function handleSetGroup(req, res, namespace) {
-  if (namespace !== NAMESPACE) {
-    console.log(`[ruler] SET group ns=${namespace} (not ours) → 202`);
-    return send(res, 202, {});
-  }
   const body = await readBody(req);
   console.log(`[ruler] SET group ns=${namespace} body:\n${body}`);
   const incoming = YAML.parse(body);
   if (!incoming?.name) return send(res, 400, { error: "missing group name" });
 
-  const groups = readGroups();
+  const groups = readGroups(namespace);
   const idx = groups.findIndex((g) => g.name === incoming.name);
   if (idx >= 0) groups[idx] = incoming;
   else groups.push(incoming);
-  writeGroups(groups);
+  writeGroups(namespace, groups);
 
   reloadPrometheus();
   console.log(`[ruler] SET group ns=${namespace} group=${incoming.name} → 202`);
@@ -133,20 +137,17 @@ async function handleSetGroup(req, res, namespace) {
 // DELETE /config/v1/rules/:namespace/:groupName
 function handleDeleteGroup(req, res, namespace, groupName) {
   console.log(`[ruler] DELETE group ns=${namespace} group=${groupName}`);
-  if (namespace === NAMESPACE) {
-    writeGroups(readGroups().filter((g) => g.name !== groupName));
-    reloadPrometheus();
-  }
+  const groups = readGroups(namespace).filter((g) => g.name !== groupName);
+  writeGroups(namespace, groups);
+  reloadPrometheus();
   send(res, 202, {});
 }
 
 // DELETE /config/v1/rules/:namespace
 function handleDeleteNamespace(req, res, namespace) {
   console.log(`[ruler] DELETE namespace ns=${namespace}`);
-  if (namespace === NAMESPACE) {
-    writeGroups([]);
-    reloadPrometheus();
-  }
+  writeGroups(namespace, []);
+  reloadPrometheus();
   send(res, 202, {});
 }
 
@@ -166,10 +167,9 @@ const proxy = createProxyMiddleware({
   },
 });
 
-// Fetch /api/v1/rules from Prometheus and rewrite the `file` field in every
-// group so it matches NAMESPACE instead of the raw filesystem path.
-// Without this Grafana sees two different namespaces and marks rules as
-// "creating" (in ruler config) and "deleting" (in Prometheus eval).
+// Rewrite the `file` field in /api/v1/rules groups from filesystem paths
+// (e.g. /rules/prometheus.yml) to bare namespace names (e.g. prometheus),
+// so Grafana can reconcile ruler config namespaces with evaluation results.
 function patchRulesResponse(req, res) {
   const url = new URL("/api/v1/rules", PROMETHEUS_URL);
   const lib = url.protocol === "https:" ? https : http;
@@ -181,9 +181,13 @@ function patchRulesResponse(req, res) {
       try { json = JSON.parse(raw); } catch (_) { return send(res, 200, raw, "application/json"); }
       const groups = json?.data?.groups;
       if (Array.isArray(groups)) {
-        groups.forEach((g) => { if (g.file === RULES_FILE) g.file = NAMESPACE; });
+        const prefix = RULES_DIR + "/";
+        groups.forEach((g) => {
+          if (g.file && g.file.startsWith(prefix) && g.file.endsWith(".yml"))
+            g.file = g.file.slice(prefix.length, -4);
+        });
       }
-      console.log(`[rules] patched file field in ${Array.isArray(groups) ? groups.length : 0} groups`);
+      console.log(`[rules] patched ${Array.isArray(groups) ? groups.length : 0} groups`);
       send(res, upstream.statusCode || 200, json);
     });
   }).on("error", (e) => {
@@ -192,8 +196,8 @@ function patchRulesResponse(req, res) {
   });
 }
 
-// We need a custom intercept just for buildinfo, rest is plain proxy
-async function patchBuildinfo(req, res) {
+// Patch buildinfo to advertise ruler support so Grafana shows the edit UI.
+function patchBuildinfo(req, res) {
   const url = new URL("/api/v1/status/buildinfo", PROMETHEUS_URL);
   const lib = url.protocol === "https:" ? https : http;
   lib.get(url, (upstream) => {
@@ -206,11 +210,9 @@ async function patchBuildinfo(req, res) {
       json.data.features = json.data.features || {};
       json.data.features.ruler_config_api = "true";
       json.data.features.alertmanager_config_api = "false";
-      console.log(`[buildinfo] patched response sent`);
       send(res, 200, json);
     });
   }).on("error", () => {
-    console.log(`[buildinfo] upstream unreachable, sending synthetic response`);
     send(res, 200, {
       status: "success",
       data: { features: { ruler_config_api: "true", alertmanager_config_api: "false" } },
@@ -220,8 +222,6 @@ async function patchBuildinfo(req, res) {
 
 // ── Router ────────────────────────────────────────────────────────────────────
 
-// Match /config/v1/rules optionally followed by /namespace and /groupName,
-// ignoring any query string (req.url includes the full query string).
 const RULER_RE = /^\/config\/v1\/rules(\/([^/?]*)(?:\/([^/?]*))?)?(?:\?.*)?$/;
 
 const server = http.createServer(async (req, res) => {
@@ -230,17 +230,12 @@ const server = http.createServer(async (req, res) => {
 
   console.log(`[req] ${method} ${url}`);
 
-  // buildinfo — patch response to advertise ruler support
-  if (method === "GET" && pathname === "/api/v1/status/buildinfo") {
+  if (method === "GET" && pathname === "/api/v1/status/buildinfo")
     return patchBuildinfo(req, res);
-  }
 
-  // rules eval — rewrite file field so namespace matches ruler config namespace
-  if (method === "GET" && pathname === "/api/v1/rules") {
+  if (method === "GET" && pathname === "/api/v1/rules")
     return patchRulesResponse(req, res);
-  }
 
-  // ruler API — match on full url (regex already tolerates query string)
   const m = url.match(RULER_RE);
   if (m) {
     const namespace = m[2] || undefined;
@@ -259,7 +254,6 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // everything else → proxy straight to Prometheus
   console.log(`[proxy] forwarding ${method} ${url} → ${PROMETHEUS_URL}`);
   proxy(req, res, (err) => {
     if (err) {
@@ -272,6 +266,5 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`grafana-ruler-proxy listening on :${PORT}`);
   console.log(`  → Prometheus:  ${PROMETHEUS_URL}`);
-  console.log(`  → Rules file:  ${RULES_FILE}`);
-  console.log(`  → Namespace:   ${NAMESPACE}`);
+  console.log(`  → Rules dir:   ${RULES_DIR}`);
 });
