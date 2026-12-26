@@ -97,7 +97,7 @@ Point Grafana at `http://grafana-ruler-proxy:8080` as the Prometheus datasource 
 |               | Original (Scala)             | This version (Bun / Node.js)                  |
 |---------------|------------------------------|-----------------------------------------------|
 | Runtime       | JVM                          | Bun (drop-in compatible with Node.js 18+)     |
-| Dependencies  | ~20 (cats, http4s, circe, …) | 2 (`yaml`, `http-proxy-middleware`)           |
+| Dependencies  | ~20 (cats, http4s, circe, …) | 1 (`yaml`)                                    |
 | Config        | JSON blob in env var         | Individual env vars                           |
 | Namespaces    | Single fixed namespace       | Multiple, each a separate file                |
 | Reload trigger| Every write + every 5 min    | Every write only                              |

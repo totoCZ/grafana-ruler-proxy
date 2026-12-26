@@ -11,7 +11,6 @@ const http = require("http");
 const https = require("https");
 const fs = require("fs");
 const path = require("path");
-const { createProxyMiddleware } = require("http-proxy-middleware");
 const YAML = require("yaml");
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -24,6 +23,8 @@ const DEBUG          = process.env.DEBUG === "1" || process.argv.includes("--deb
 const dbg = DEBUG ? console.log : () => {};
 
 if (!PROMETHEUS_URL) throw new Error("PROMETHEUS_URL is required");
+const UPSTREAM = new URL(PROMETHEUS_URL);
+const UPSTREAM_LIB = UPSTREAM.protocol === "https:" ? https : http;
 
 // ── Namespace ↔ file helpers ──────────────────────────────────────────────────
 
@@ -46,7 +47,9 @@ function writeGroups(namespace, groups) {
   if (groups.length === 0) {
     if (fs.existsSync(file)) fs.unlinkSync(file);
   } else {
-    fs.writeFileSync(file, YAML.stringify({ groups }), "utf8");
+    const tmp = `${file}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, YAML.stringify({ groups }), "utf8");
+    fs.renameSync(tmp, file);
   }
 }
 
@@ -66,9 +69,9 @@ function readAllNamespaces() {
 // ── Prometheus reload ─────────────────────────────────────────────────────────
 
 function reloadPrometheus() {
-  const url = new URL("/-/reload", PROMETHEUS_URL);
-  const lib = url.protocol === "https:" ? https : http;
-  const req = lib.request(url, { method: "POST" }, (res) => {
+  const url = new URL("/-/reload", UPSTREAM);
+  const req = UPSTREAM_LIB.request(url, { method: "POST" }, (res) => {
+    res.resume();
     console.log(`[reload] Prometheus responded ${res.statusCode}`);
   });
   req.on("error", (e) => console.error("[reload] failed:", e.message));
@@ -156,30 +159,41 @@ function handleDeleteNamespace(req, res, namespace) {
 
 // ── Proxy + upstream response patches ────────────────────────────────────────
 
-const proxy = createProxyMiddleware({
-  target: PROMETHEUS_URL,
-  changeOrigin: true,
-  selfHandleResponse: false,
-  on: {
-    proxyRes(proxyRes, req, res) {
+function proxyRequest(req, res) {
+  const headers = { ...req.headers, host: UPSTREAM.host };
+  const proxyReq = UPSTREAM_LIB.request(
+    {
+      protocol: UPSTREAM.protocol,
+      hostname: UPSTREAM.hostname,
+      port: UPSTREAM.port || (UPSTREAM.protocol === "https:" ? 443 : 80),
+      method: req.method,
+      path: req.url,
+      headers,
+    },
+    (proxyRes) => {
       dbg(`[proxy] upstream ${proxyRes.statusCode} ← ${req.method} ${req.url}`);
-    },
-    error(err, req, res) {
-      console.error(`[proxy] error for ${req.method} ${req.url}: ${err.message}`);
-    },
-  },
-});
+      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+      proxyRes.pipe(res);
+    }
+  );
+
+  proxyReq.on("error", (err) => {
+    console.error(`[proxy] error for ${req.method} ${req.url}: ${err.message}`);
+    if (!res.headersSent) send(res, 502, { error: "upstream error" });
+    else res.destroy();
+  });
+
+  req.on("aborted", () => proxyReq.destroy());
+  req.pipe(proxyReq);
+}
 
 // Rewrite the `file` field in /api/v1/rules groups from filesystem paths
 // (e.g. /rules/prometheus.yml) to bare namespace names (e.g. prometheus),
 // so Grafana can reconcile ruler config namespaces with evaluation results.
 function patchRulesResponse(req, res) {
-  const url = new URL("/api/v1/rules", PROMETHEUS_URL);
-  const lib = url.protocol === "https:" ? https : http;
-  lib.get(url, (upstream) => {
-    let raw = "";
-    upstream.on("data", (c) => (raw += c));
-    upstream.on("end", () => {
+  const url = new URL("/api/v1/rules", UPSTREAM);
+  UPSTREAM_LIB.get(url, (upstream) => {
+    readBody(upstream).then((raw) => {
       let json;
       try { json = JSON.parse(raw); } catch (_) { return send(res, 200, raw, "application/json"); }
       const groups = json?.data?.groups;
@@ -192,6 +206,9 @@ function patchRulesResponse(req, res) {
       }
       dbg(`[rules] patched ${Array.isArray(groups) ? groups.length : 0} groups`);
       send(res, upstream.statusCode || 200, json);
+    }).catch((e) => {
+      console.error("[rules] read error:", e.message);
+      send(res, 502, { error: "upstream error" });
     });
   }).on("error", (e) => {
     console.error("[rules] upstream error:", e.message);
@@ -201,12 +218,9 @@ function patchRulesResponse(req, res) {
 
 // Patch buildinfo to advertise ruler support so Grafana shows the edit UI.
 function patchBuildinfo(req, res) {
-  const url = new URL("/api/v1/status/buildinfo", PROMETHEUS_URL);
-  const lib = url.protocol === "https:" ? https : http;
-  lib.get(url, (upstream) => {
-    let raw = "";
-    upstream.on("data", (c) => (raw += c));
-    upstream.on("end", () => {
+  const url = new URL("/api/v1/status/buildinfo", UPSTREAM);
+  UPSTREAM_LIB.get(url, (upstream) => {
+    readBody(upstream).then((raw) => {
       let json = {};
       try { json = JSON.parse(raw); } catch (_) { json = { status: "success" }; }
       json.data = json.data || {};
@@ -214,6 +228,11 @@ function patchBuildinfo(req, res) {
       json.data.features.ruler_config_api = "true";
       json.data.features.alertmanager_config_api = "false";
       send(res, 200, json);
+    }).catch(() => {
+      send(res, 200, {
+        status: "success",
+        data: { features: { ruler_config_api: "true", alertmanager_config_api: "false" } },
+      });
     });
   }).on("error", () => {
     send(res, 200, {
@@ -241,8 +260,14 @@ const server = http.createServer(async (req, res) => {
 
   const m = url.match(RULER_RE);
   if (m) {
-    const namespace = m[2] || undefined;
-    const groupName = m[3] || undefined;
+    let namespace;
+    let groupName;
+    try {
+      namespace = m[2] ? decodeURIComponent(m[2]) : undefined;
+      groupName = m[3] ? decodeURIComponent(m[3]) : undefined;
+    } catch (_) {
+      return send(res, 400, { error: "malformed path encoding" });
+    }
     dbg(`[ruler] matched: namespace=${namespace} group=${groupName}`);
     try {
       if (method === "GET" && !namespace)               return handleListNamespaces(req, res);
@@ -258,12 +283,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   dbg(`[proxy] forwarding ${method} ${url} → ${PROMETHEUS_URL}`);
-  proxy(req, res, (err) => {
-    if (err) {
-      console.error("[proxy]", err.message);
-      send(res, 502, { error: "upstream error" });
-    }
-  });
+  proxyRequest(req, res);
 });
 
 server.listen(PORT, () => {
