@@ -94,15 +94,30 @@ Point Grafana at `http://grafana-ruler-proxy:8080` as the Prometheus datasource 
 
 ## Improvements over the original
 
-|               | Original (Scala)             | This version (Node.js)                        |
+|               | Original (Scala)             | This version (Bun / Node.js)                  |
 |---------------|------------------------------|-----------------------------------------------|
-| Runtime       | JVM                          | Node.js                                       |
+| Runtime       | JVM                          | Bun (drop-in compatible with Node.js 18+)     |
 | Dependencies  | ~20 (cats, http4s, circe, …) | 2 (`yaml`, `http-proxy-middleware`)           |
 | Config        | JSON blob in env var         | Individual env vars                           |
 | Namespaces    | Single fixed namespace       | Multiple, each a separate file                |
 | Reload trigger| Every write + every 5 min    | Every write only                              |
 | Alertmanager  | Supported                    | Omitted (not needed for most setups)          |
-| Image size    | ~300 MB                      | ~80 MB                                        |
+| Image size    | ~300 MB                      | ~166 MB uncompressed (`oven/bun:alpine`)      |
+
+### Runtime benchmark: Bun vs Node.js
+
+Measured in OCI containers (`podman`, cgroup v2) against 14 real YAML rule files and a 500-request mixed burst (concurrency 10: proxied Prometheus queries, `/api/v1/rules` rewrites, and YAML ruler reads):
+
+| Metric                       | Node.js 24 (`node:24-alpine`) | Bun 1.5 (`oven/bun:alpine`) | Delta     |
+|------------------------------|------------------------------:|----------------------------:|----------:|
+| Image size (uncompressed)    | 196 MB                        | **166 MB**                  | -15%      |
+| Idle RSS (anon / file)       | 67.6 MiB (16.1 / 51.6)        | **39.4 MiB** (8.1 / 31.3)   | **-42%**  |
+| Peak RSS under load          | 213.2 MiB                     | **131.5 MiB**               | **-38%**  |
+| Peak cgroup memory           | 231.3 MiB                     | **142.8 MiB**               | **-38%**  |
+| Settled RSS (10s post-load)  | 70.6 MiB (17.2 anon)          | **69.4 MiB** (32.0 anon)    | -2%       |
+| Throughput (500 mixed reqs)  | 118.8 req/s (p95: 220 ms)     | **129.6 req/s** (p95: 169 ms) | **+9%** |
+
+Bun runs the exact same codebase with zero changes, cuts idle and peak RAM by ~40%, and improves p95 latency by ~23%. (`bun --smol` tested within ~1 MiB of default Bun; AWS LLRT v0.10 was also evaluated — 9.5 MiB idle / 25 MiB peak in a 12 MB `scratch` image — but lacks `node:http` and requires a custom `node:net` HTTP server rewrite, with ~7x lower throughput due to QuickJS having no JIT.)
 
 ## License
 
