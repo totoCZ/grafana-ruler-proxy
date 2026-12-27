@@ -4,7 +4,8 @@ Brings the Grafana alert rule editor UI to plain **Prometheus** — no Mimir req
 
 ✅ Edit alert rules in Grafana UI  
 ✅ Multiple namespaces, each backed by its own `{namespace}.yml`  
-✅ Hot-reloads Prometheus on every save  
+✅ Optional Alertmanager config API + `/alertmanager/*` proxy  
+✅ Hot-reloads Prometheus (and Alertmanager) on every save  
 ✅ Transparent proxy for all other Prometheus API calls  
 
 Grafana's rule editing UI is gated behind Mimir's Ruler API. This proxy sits between Grafana and Prometheus, handles the ruler endpoints by reading/writing local YAML files, fires a Prometheus reload on every change, and transparently proxies everything else.
@@ -30,25 +31,35 @@ Grafana  ──►  grafana-ruler-proxy  ──►  Prometheus  (all metric quer
               POST /-/reload  (on every write)
 ```
 
-1. **`/api/v1/status/buildinfo`** — patched to set `ruler_config_api: true`, the flag Grafana checks before showing the rule editor
+1. **`/api/v1/status/buildinfo`** — patched to set `ruler_config_api: true` (and `alertmanager_config_api: true` when `ALERTMANAGER_URL` is configured), the flags Grafana checks before showing the edit UIs
 2. **`/api/v1/rules`** — intercepted to rewrite the `file` field from filesystem paths back to namespace names, so Grafana can reconcile config with evaluation state
 3. **`/config/v1/rules/...`** — ruler CRUD handled locally; each namespace maps to `{RULES_DIR}/{namespace}.yml`, created/deleted automatically
-4. **Everything else** — proxied straight to Prometheus unchanged
+4. **`/api/v1/alerts` & `/alertmanager/*`** *(optional, when `ALERTMANAGER_URL` is set)* — `GET`/`POST`/`DELETE /api/v1/alerts` reads/writes `ALERTMANAGER_CONFIG_PATH` atomically and triggers `POST {ALERTMANAGER_URL}/-/reload`; `/alertmanager/*` strips the `/alertmanager` prefix and proxies to Alertmanager
+5. **Everything else** — proxied straight to Prometheus unchanged
+
+### Alertmanager caveats
+
+- **`template_files` is not persisted** (same as upstream `lhns/grafana-ruler-proxy`). `GET /api/v1/alerts` always returns `template_files: {}`, and any `template_files` sent on `POST /api/v1/alerts` are ignored with a warning log (not YAML-parsed, so Go templates will not break requests).
+- **Mount the directory, not the single file.** Writes use atomic temp-file + `renameSync`, which fails with `EBUSY` on a single-file bind mount on Linux. Mount the parent directory (e.g. `/etc/alertmanager`) and point `ALERTMANAGER_CONFIG_PATH` at the file inside it.
+- **`/api/v1/alerts` shadows Prometheus's `/api/v1/alerts`.** When `ALERTMANAGER_URL` is set, `GET`/`POST`/`DELETE /api/v1/alerts` are handled by the Alertmanager config API instead of proxying to Prometheus (same precedence as upstream).
 
 ## Requirements
 
 - Bun 1.5+ (or Docker/Podman to build the AOT binary)
 - Prometheus with `--web.enable-lifecycle` (enables `/-/reload`)
 - Prometheus `rule_files` pointing at the same directory, e.g. `/rules/*.yml`
+- *(Optional)* Alertmanager reachable at `ALERTMANAGER_URL` with its config directory mounted read-write (lifecycle reload `/-/reload` is enabled by default in Alertmanager)
 
 ## Configuration
 
-| Env var          | Required | Default  | Description                        |
-|------------------|----------|----------|------------------------------------|
-| `PROMETHEUS_URL` | ✅        | —        | Prometheus base URL                |
-| `RULES_DIR`      |          | `/rules` | Directory for per-namespace `.yml` files |
-| `PORT`           |          | `8080`   | Port to listen on                  |
-| `DEBUG`          |          | —        | Set to `1` or pass `--debug` to enable request logging |
+| Env var                    | Required | Default                          | Description                                                       |
+|----------------------------|----------|----------------------------------|-------------------------------------------------------------------|
+| `PROMETHEUS_URL`           | ✅        | —                                | Prometheus base URL                                               |
+| `RULES_DIR`                |          | `/rules`                         | Directory for per-namespace `.yml` files                          |
+| `ALERTMANAGER_URL`         |          | —                                | Alertmanager base URL; setting this enables the Alertmanager API  |
+| `ALERTMANAGER_CONFIG_PATH` |          | `/alertmanager/alertmanager.yml` | Path to `alertmanager.yml` (requires `ALERTMANAGER_URL`)          |
+| `PORT`                     |          | `8080`                           | Port to listen on                                                 |
+| `DEBUG`                    |          | —                                | Set to `1` or pass `--debug` to enable request logging            |
 
 ## Running
 
@@ -57,6 +68,8 @@ bun install
 
 PROMETHEUS_URL=http://prometheus:9090 \
 RULES_DIR=/etc/prometheus/rules \
+ALERTMANAGER_URL=http://alertmanager:9093 \
+ALERTMANAGER_CONFIG_PATH=/etc/alertmanager/alertmanager.yml \
 bun grafana-ruler-proxy.ts
 ```
 
@@ -69,8 +82,11 @@ services:
     environment:
       PROMETHEUS_URL: http://prometheus:9090
       RULES_DIR: /rules
+      ALERTMANAGER_URL: http://alertmanager:9093
+      ALERTMANAGER_CONFIG_PATH: /alertmanager/alertmanager.yml
     volumes:
       - ./rules:/rules
+      - ./alertmanager:/alertmanager
     ports:
       - "8080:8080"
 
@@ -101,7 +117,7 @@ Point Grafana at `http://grafana-ruler-proxy:8080` as the Prometheus datasource 
 | Config        | JSON blob in env var         | Individual env vars                           |
 | Namespaces    | Single fixed namespace       | Multiple, each a separate file                |
 | Reload trigger| Every write + every 5 min    | Every write only                              |
-| Alertmanager  | Supported                    | Omitted (not needed for most setups)          |
+| Alertmanager  | Supported (`template_files` stubbed) | Optional, same (`template_files` not persisted) |
 | Image size    | ~300 MB                      | ~58 MB uncompressed (Alpine + trimmed AOT)    |
 
 ### Runtime benchmark: Bun AOT vs Bun JIT vs Node.js

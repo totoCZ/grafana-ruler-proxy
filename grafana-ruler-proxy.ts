@@ -2,10 +2,14 @@
 // grafana-ruler-proxy — TypeScript / Bun edition
 //
 // ENV VARS:
-//   PORT           (default: 8080)
-//   PROMETHEUS_URL e.g. http://prometheus:9090  (required)
-//   RULES_DIR      directory for per-namespace rule files (default: /rules)
-//                  each namespace maps to {RULES_DIR}/{namespace}.yml
+//   PORT                     (default: 8080)
+//   PROMETHEUS_URL           e.g. http://prometheus:9090  (required)
+//   RULES_DIR                directory for per-namespace rule files (default: /rules)
+//                            each namespace maps to {RULES_DIR}/{namespace}.yml
+//   ALERTMANAGER_URL         e.g. http://alertmanager:9093  (optional; enables AM API)
+//   ALERTMANAGER_CONFIG_PATH path to alertmanager.yml (default: /alertmanager/alertmanager.yml
+//                            when ALERTMANAGER_URL is set)
+//   DEBUG                    set to 1 or pass --debug for verbose request logging
 
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
@@ -48,19 +52,50 @@ interface BuildinfoResponse {
   [key: string]: unknown;
 }
 
+interface UpstreamTarget {
+  url: URL;
+  lib: typeof http | typeof https;
+  port: string | number;
+  label: string;
+}
+
+interface AlertmanagerTarget extends UpstreamTarget {
+  configPath: string;
+}
+
 // ── Config ────────────────────────────────────────────────────────────────────
 
 const PORT: number = parseInt(process.env.PORT || "8080", 10);
 const PROMETHEUS_URL: string | undefined = process.env.PROMETHEUS_URL;
 const RULES_DIR: string = process.env.RULES_DIR || "/rules";
+const ALERTMANAGER_URL: string | undefined = process.env.ALERTMANAGER_URL;
+const ALERTMANAGER_CONFIG_PATH: string | undefined = process.env.ALERTMANAGER_CONFIG_PATH;
 const DEBUG: boolean = process.env.DEBUG === "1" || process.argv.includes("--debug");
 
 const dbg: (...args: unknown[]) => void = DEBUG ? console.log : () => {};
 
+function makeUpstream(rawUrl: string, label: string): UpstreamTarget {
+  const url = new URL(rawUrl);
+  return {
+    url,
+    lib: url.protocol === "https:" ? https : http,
+    port: url.port || (url.protocol === "https:" ? 443 : 80),
+    label,
+  };
+}
+
 if (!PROMETHEUS_URL) throw new Error("PROMETHEUS_URL is required");
-const UPSTREAM = new URL(PROMETHEUS_URL);
-const UPSTREAM_LIB = UPSTREAM.protocol === "https:" ? https : http;
-const UPSTREAM_PORT = UPSTREAM.port || (UPSTREAM.protocol === "https:" ? 443 : 80);
+if (!ALERTMANAGER_URL && ALERTMANAGER_CONFIG_PATH) {
+  throw new Error("ALERTMANAGER_URL is required when ALERTMANAGER_CONFIG_PATH is set");
+}
+
+const PROMETHEUS: UpstreamTarget = makeUpstream(PROMETHEUS_URL, "Prometheus");
+const ALERTMANAGER: AlertmanagerTarget | undefined = ALERTMANAGER_URL
+  ? {
+      ...makeUpstream(ALERTMANAGER_URL, "Alertmanager"),
+      configPath: ALERTMANAGER_CONFIG_PATH || "/alertmanager/alertmanager.yml",
+    }
+  : undefined;
 
 // ── Namespace ↔ file helpers ──────────────────────────────────────────────────
 
@@ -116,15 +151,52 @@ function readAllNamespaces(): Record<string, RuleGroup[]> {
   return result;
 }
 
-// ── Prometheus reload ─────────────────────────────────────────────────────────
+// ── Alertmanager config file helpers ──────────────────────────────────────────
 
-function reloadPrometheus(): void {
-  const url = new URL("/-/reload", UPSTREAM);
-  const req = UPSTREAM_LIB.request(url, { method: "POST" }, (res) => {
-    res.resume();
-    console.log(`[reload] Prometheus responded ${res.statusCode}`);
-  });
-  req.on("error", (e: Error) => console.error("[reload] failed:", e.message));
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readAlertmanagerConfig(filePath: string): string {
+  if (!fs.existsSync(filePath)) return YAML.stringify({});
+  const raw = fs.readFileSync(filePath, "utf8");
+  if (raw.trim().length === 0) return YAML.stringify({});
+  const parsed: unknown = YAML.parse(raw);
+  return parsed === null || parsed === undefined ? YAML.stringify({}) : raw;
+}
+
+function writeAlertmanagerConfig(filePath: string, content: string): void {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, content, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+// ── Upstream helpers ──────────────────────────────────────────────────────────
+
+function joinUpstreamPath(baseUrl: URL, strippedPath: string, query: string): string {
+  const basePath = baseUrl.pathname.replace(/\/+$/, "");
+  const suffix = strippedPath.startsWith("/") ? strippedPath : `/${strippedPath}`;
+  return `${basePath}${suffix}${query}`;
+}
+
+function reloadUpstream(target: UpstreamTarget): void {
+  const targetPath = joinUpstreamPath(target.url, "/-/reload", "");
+  const req = target.lib.request(
+    {
+      protocol: target.url.protocol,
+      hostname: target.url.hostname,
+      port: target.port,
+      method: "POST",
+      path: targetPath,
+    },
+    (res) => {
+      res.resume();
+      console.log(`[reload] ${target.label} responded ${res.statusCode}`);
+    },
+  );
+  req.on("error", (e: Error) => console.error(`[reload] ${target.label} failed:`, e.message));
   req.end();
 }
 
@@ -201,7 +273,7 @@ async function handleSetGroup(
   else groups.push(incoming);
   writeGroups(namespace, groups);
 
-  reloadPrometheus();
+  reloadUpstream(PROMETHEUS);
   dbg(`[ruler] SET group ns=${namespace} group=${incoming.name} → 202`);
   send(res, 202, {});
 }
@@ -216,7 +288,7 @@ function handleDeleteGroup(
   dbg(`[ruler] DELETE group ns=${namespace} group=${groupName}`);
   const groups = readGroups(namespace).filter((g) => g.name !== groupName);
   writeGroups(namespace, groups);
-  reloadPrometheus();
+  reloadUpstream(PROMETHEUS);
   send(res, 202, {});
 }
 
@@ -224,32 +296,110 @@ function handleDeleteGroup(
 function handleDeleteNamespace(_req: IncomingMessage, res: ServerResponse, namespace: string): void {
   dbg(`[ruler] DELETE namespace ns=${namespace}`);
   writeGroups(namespace, []);
-  reloadPrometheus();
+  reloadUpstream(PROMETHEUS);
   send(res, 202, {});
+}
+
+// ── Alertmanager config API handlers ──────────────────────────────────────────
+
+// GET /api/v1/alerts
+function handleGetAlertmanagerConfig(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  am: AlertmanagerTarget,
+): void {
+  const payload = YAML.stringify({
+    alertmanager_config: readAlertmanagerConfig(am.configPath),
+    template_files: {},
+  });
+  dbg(`[alertmanager] GET config → 200`);
+  send(res, 200, payload, "text/yaml");
+}
+
+// POST /api/v1/alerts
+async function handleSetAlertmanagerConfig(
+  req: IncomingMessage,
+  res: ServerResponse,
+  am: AlertmanagerTarget,
+): Promise<void> {
+  const body = await readBody(req);
+  dbg(`[alertmanager] SET config body:\n${body}`);
+
+  let incoming: unknown;
+  try {
+    incoming = YAML.parse(body);
+  } catch {
+    return send(res, 400, { error: "invalid YAML" });
+  }
+
+  if (!isRecord(incoming) || typeof incoming.alertmanager_config !== "string") {
+    return send(res, 400, { error: "missing alertmanager_config" });
+  }
+
+  let parsedConfig: unknown;
+  try {
+    parsedConfig = YAML.parse(incoming.alertmanager_config);
+  } catch {
+    return send(res, 400, { error: "invalid alertmanager_config YAML" });
+  }
+
+  if (parsedConfig !== null && parsedConfig !== undefined && !isRecord(parsedConfig)) {
+    return send(res, 400, { error: "alertmanager_config must be a YAML mapping" });
+  }
+
+  // Matches upstream behavior: template_files are accepted as raw strings (not
+  // YAML-parsed) and intentionally not persisted to disk.
+  if (isRecord(incoming.template_files) && Object.keys(incoming.template_files).length > 0) {
+    console.warn(
+      `[alertmanager] ignoring ${Object.keys(incoming.template_files).length} template_files (not supported)`,
+    );
+  }
+
+  writeAlertmanagerConfig(am.configPath, YAML.stringify(parsedConfig ?? {}));
+  reloadUpstream(am);
+  dbg(`[alertmanager] SET config → 201`);
+  send(res, 201, {});
+}
+
+// DELETE /api/v1/alerts
+function handleDeleteAlertmanagerConfig(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  am: AlertmanagerTarget,
+): void {
+  dbg(`[alertmanager] DELETE config`);
+  writeAlertmanagerConfig(am.configPath, YAML.stringify({}));
+  reloadUpstream(am);
+  send(res, 200, {});
 }
 
 // ── Proxy + upstream response patches ────────────────────────────────────────
 
-function proxyRequest(req: IncomingMessage, res: ServerResponse): void {
-  const headers = { ...req.headers, host: UPSTREAM.host };
-  const proxyReq = UPSTREAM_LIB.request(
+function proxyRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  target: UpstreamTarget,
+  targetPath: string = req.url ?? "/",
+): void {
+  const headers = { ...req.headers, host: target.url.host };
+  const proxyReq = target.lib.request(
     {
-      protocol: UPSTREAM.protocol,
-      hostname: UPSTREAM.hostname,
-      port: UPSTREAM_PORT,
+      protocol: target.url.protocol,
+      hostname: target.url.hostname,
+      port: target.port,
       method: req.method,
-      path: req.url,
+      path: targetPath,
       headers,
     },
     (proxyRes) => {
-      dbg(`[proxy] upstream ${proxyRes.statusCode} ← ${req.method} ${req.url}`);
+      dbg(`[proxy:${target.label}] upstream ${proxyRes.statusCode} ← ${req.method} ${targetPath}`);
       res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
       proxyRes.pipe(res);
     },
   );
 
   proxyReq.on("error", (err: Error) => {
-    console.error(`[proxy] error for ${req.method} ${req.url}: ${err.message}`);
+    console.error(`[proxy:${target.label}] error for ${req.method} ${targetPath}: ${err.message}`);
     if (!res.headersSent) send(res, 502, { error: "upstream error" });
     else res.destroy();
   });
@@ -262,8 +412,8 @@ function proxyRequest(req: IncomingMessage, res: ServerResponse): void {
 // (e.g. /rules/prometheus.yml) to bare namespace names (e.g. prometheus),
 // so Grafana can reconcile ruler config namespaces with evaluation results.
 function patchRulesResponse(_req: IncomingMessage, res: ServerResponse): void {
-  const url = new URL("/api/v1/rules", UPSTREAM);
-  UPSTREAM_LIB.get(url, (upstream) => {
+  const url = new URL("/api/v1/rules", PROMETHEUS.url);
+  PROMETHEUS.lib.get(url, (upstream) => {
     readBody(upstream)
       .then((raw) => {
         let parsed: unknown;
@@ -302,14 +452,19 @@ function patchRulesResponse(_req: IncomingMessage, res: ServerResponse): void {
 function fallbackBuildinfo(): BuildinfoResponse {
   return {
     status: "success",
-    data: { features: { ruler_config_api: "true", alertmanager_config_api: "false" } },
+    data: {
+      features: {
+        ruler_config_api: "true",
+        alertmanager_config_api: ALERTMANAGER ? "true" : "false",
+      },
+    },
   };
 }
 
-// Patch buildinfo to advertise ruler support so Grafana shows the edit UI.
+// Patch buildinfo to advertise ruler (and optionally alertmanager) support.
 function patchBuildinfo(_req: IncomingMessage, res: ServerResponse): void {
-  const url = new URL("/api/v1/status/buildinfo", UPSTREAM);
-  UPSTREAM_LIB.get(url, (upstream) => {
+  const url = new URL("/api/v1/status/buildinfo", PROMETHEUS.url);
+  PROMETHEUS.lib.get(url, (upstream) => {
     readBody(upstream)
       .then((raw) => {
         let json: BuildinfoResponse;
@@ -325,7 +480,7 @@ function patchBuildinfo(_req: IncomingMessage, res: ServerResponse): void {
         const data = json.data ?? {};
         const features = data.features ?? {};
         features.ruler_config_api = "true";
-        features.alertmanager_config_api = "false";
+        features.alertmanager_config_api = ALERTMANAGER ? "true" : "false";
         data.features = features;
         json.data = data;
         send(res, 200, json);
@@ -341,9 +496,32 @@ const RULER_RE = /^\/config\/v1\/rules(\/([^/?]*)(?:\/([^/?]*))?)?(?:\?.*)?$/;
 const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
   const method = req.method ?? "GET";
   const url = req.url ?? "/";
-  const pathname = url.split("?")[0] ?? "/";
+  const qIdx = url.indexOf("?");
+  const pathname = qIdx >= 0 ? url.slice(0, qIdx) : url;
+  const query = qIdx >= 0 ? url.slice(qIdx) : "";
 
   dbg(`[req] ${method} ${url}`);
+
+  if (ALERTMANAGER) {
+    if (pathname === "/api/v1/alerts") {
+      try {
+        if (method === "GET") return handleGetAlertmanagerConfig(req, res, ALERTMANAGER);
+        if (method === "POST") return await handleSetAlertmanagerConfig(req, res, ALERTMANAGER);
+        if (method === "DELETE") return handleDeleteAlertmanagerConfig(req, res, ALERTMANAGER);
+      } catch (err: unknown) {
+        console.error("[alertmanager]", err);
+        const message = err instanceof Error ? err.message : String(err);
+        return send(res, 500, { error: message });
+      }
+    }
+
+    if (pathname === "/alertmanager" || pathname.startsWith("/alertmanager/")) {
+      const strippedPath = pathname.slice("/alertmanager".length) || "/";
+      const targetPath = joinUpstreamPath(ALERTMANAGER.url, strippedPath, query);
+      dbg(`[proxy:Alertmanager] forwarding ${method} ${url} → ${ALERTMANAGER.url.href}`);
+      return proxyRequest(req, res, ALERTMANAGER, targetPath);
+    }
+  }
 
   if (method === "GET" && pathname === "/api/v1/status/buildinfo") {
     return patchBuildinfo(req, res);
@@ -386,12 +564,16 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
     }
   }
 
-  dbg(`[proxy] forwarding ${method} ${url} → ${PROMETHEUS_URL}`);
-  proxyRequest(req, res);
+  dbg(`[proxy:Prometheus] forwarding ${method} ${url} → ${PROMETHEUS_URL}`);
+  proxyRequest(req, res, PROMETHEUS);
 });
 
 server.listen(PORT, () => {
   console.log(`grafana-ruler-proxy listening on :${PORT}`);
-  console.log(`  → Prometheus:  ${PROMETHEUS_URL}`);
-  console.log(`  → Rules dir:   ${RULES_DIR}`);
+  console.log(`  → Prometheus:    ${PROMETHEUS_URL}`);
+  console.log(`  → Rules dir:     ${RULES_DIR}`);
+  if (ALERTMANAGER) {
+    console.log(`  → Alertmanager:  ${ALERTMANAGER.url.href}`);
+    console.log(`  → AM config:     ${ALERTMANAGER.configPath}`);
+  }
 });
