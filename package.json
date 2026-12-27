@@ -2,11 +2,16 @@
   "name": "grafana-ruler-proxy",
   "version": "1.0.0",
   "description": "Grafana Ruler API proxy for Prometheus — enables editable alert rules UI",
-  "main": "grafana-ruler-proxy.js",
+  "main": "grafana-ruler-proxy.ts",
   "scripts": {
-    "start": "node grafana-ruler-proxy.js"
+    "start": "bun grafana-ruler-proxy.ts",
+    "check": "bun check grafana-ruler-proxy.ts",
+    "build": "bun compile --trim ./grafana-ruler-proxy.ts --outfile grafana-ruler-proxy"
   },
   "dependencies": {
     "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0"
   }
 }

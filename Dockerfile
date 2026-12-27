@@ -1,9 +1,10 @@
 FROM docker.io/oven/bun:alpine AS builder
 WORKDIR /build
 COPY package*.json ./
-RUN bun install --production
-COPY grafana-ruler-proxy.js .
-RUN bun compile --trim ./grafana-ruler-proxy.js --outfile /build/grafana-ruler-proxy
+RUN bun install
+COPY grafana-ruler-proxy.ts .
+RUN bun run check
+RUN bun compile --trim ./grafana-ruler-proxy.ts --outfile /build/grafana-ruler-proxy
 
 FROM docker.io/library/alpine:latest
 RUN apk add --no-cache libstdc++ libgcc
@@ -16,11 +17,11 @@ ENTRYPOINT ["/grafana-ruler-proxy"]
 # WORKDIR /app
 # COPY package*.json ./
 # RUN bun install --production
-# COPY grafana-ruler-proxy.js .
+# COPY grafana-ruler-proxy.ts .
 # EXPOSE 8080
-# CMD ["bun", "grafana-ruler-proxy.js"]
+# CMD ["bun", "grafana-ruler-proxy.ts"]
 
-# Previous Node.js configuration:
+# Previous Node.js configuration (for the pre-TS JS version):
 # FROM node:24-alpine
 # WORKDIR /app
 # COPY package*.json ./
