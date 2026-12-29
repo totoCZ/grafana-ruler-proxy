@@ -8,9 +8,6 @@
     "check": "bun check grafana-ruler-proxy.ts",
     "build": "bun compile --trim ./grafana-ruler-proxy.ts --outfile grafana-ruler-proxy"
   },
-  "dependencies": {
-    "yaml": "^2.7.0"
-  },
   "devDependencies": {
     "@types/bun": "^1.5.0"
   }

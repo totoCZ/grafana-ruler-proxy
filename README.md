@@ -10,7 +10,7 @@ Brings the Grafana alert rule editor UI to plain **Prometheus** — no Mimir req
 
 Grafana's rule editing UI is gated behind Mimir's Ruler API. This proxy sits between Grafana and Prometheus, handles the ruler endpoints by reading/writing local YAML files, fires a Prometheus reload on every change, and transparently proxies everything else.
 
-Rewrite of [lhns/grafana-ruler-proxy](https://github.com/lhns/grafana-ruler-proxy) in Node.js.
+Rewrite of [lhns/grafana-ruler-proxy](https://github.com/lhns/grafana-ruler-proxy) in TypeScript/Bun (zero runtime dependencies, AOT-compiled native binary).
 
 <p align="center">
 <img src="contrib/brand.png" width="100%">
@@ -110,30 +110,40 @@ Point Grafana at `http://grafana-ruler-proxy:8080` as the Prometheus datasource 
 
 ## Improvements over the original
 
-|               | Original (Scala)             | This version (Bun AOT / Node.js)              |
-|---------------|------------------------------|-----------------------------------------------|
-| Runtime       | JVM                          | Bun 1.5 AOT native binary (Node.js 18+ compat)|
-| Dependencies  | ~20 (cats, http4s, circe, …) | 1 (`yaml`)                                    |
-| Config        | JSON blob in env var         | Individual env vars                           |
-| Namespaces    | Single fixed namespace       | Multiple, each a separate file                |
-| Reload trigger| Every write + every 5 min    | Every write only                              |
-| Alertmanager  | Supported (`template_files` stubbed) | Optional, same (`template_files` not persisted) |
-| Image size    | ~300 MB                      | ~58 MB uncompressed (Alpine + trimmed AOT)    |
+|               | Original (Scala)                     | This version (Bun 1.5 AOT)                           |
+|---------------|--------------------------------------|------------------------------------------------------|
+| Runtime       | JVM                                  | Bun 1.5 AOT native binary (`bun compile --trim`)     |
+| Dependencies  | ~20 (cats, http4s, circe, …)         | **0 runtime** (uses built-in `Bun.YAML` & `node:http`) |
+| Config        | JSON blob in env var                 | Individual env vars                                  |
+| Namespaces    | Single fixed namespace               | Multiple, each a separate file                       |
+| Reload trigger| Every write + every 5 min            | Every write only                                     |
+| Alertmanager  | Supported (`template_files` stubbed) | Optional, same (`template_files` not persisted)      |
+| Image size    | ~300 MB                              | ~54 MB uncompressed (Alpine + 40 MiB trimmed binary) |
 
-### Runtime benchmark: Bun AOT vs Bun JIT vs Node.js
+## JS = Fast? Runtime benchmarks & lessons
 
-Measured in OCI containers (`podman`, cgroup v2) against 14 real YAML rule files and a 500-request mixed burst (concurrency 10: proxied Prometheus queries, `/api/v1/rules` rewrites, and YAML ruler reads):
+This repo doubled as a testbed to see how far modern JS/TS runtimes can be pushed for small, always-on server containers — without rewriting in Go or Rust.
 
-| Metric                       | Node.js 24 (`node:24-alpine`) | Bun 1.5 JIT (`oven/bun:alpine`) | **Bun 1.5 AOT (`--trim`)** | vs Node.js |
-|------------------------------|------------------------------:|--------------------------------:|---------------------------:|-----------:|
-| Image size (uncompressed)    | 196 MB                        | 166 MB                          | **57.6 MB**                | **-71%**   |
-| Idle RSS (anon / file)       | 67.6 MiB (16.1 / 51.6)        | 39.4 MiB (8.1 / 31.3)           | **25.7 MiB** (2.7 / 23.0)  | **-62%**   |
-| Peak RSS under load          | 213.2 MiB                     | 131.5 MiB                       | **61.8 MiB**               | **-71%**   |
-| Peak cgroup memory           | 231.3 MiB                     | 142.8 MiB                       | **68.3 MiB**               | **-70%**   |
-| Settled RSS (10s post-load)  | 70.6 MiB (17.2 anon)          | 69.4 MiB (32.0 anon)            | **33.0 MiB** (6.6 anon)    | **-53%**   |
-| Throughput (500 mixed reqs)  | 118.8 req/s (p95: 220 ms)     | 129.6 req/s (p95: 169 ms)       | **182.9 req/s** (p95: 106 ms) | **+54%** |
+Measured in OCI containers (`podman`, cgroup v2) against 15 real YAML rule files and a 500-request mixed burst (concurrency 10: 40% proxied 15 KB Prometheus queries, 30% JSON rewrite/buildinfo, 30% YAML ruler reads):
 
-`bun compile --trim` compiles `grafana-ruler-proxy.ts` and `yaml` ahead of time to native machine code without the JIT — cutting idle anon RAM to **2.7 MiB**, settled anon RAM to **6.6 MiB**, peak cgroup RAM by **70%**, and p95 latency by **52%**. (AWS LLRT v0.10 was also evaluated — 9.5 MiB idle / 25 MiB peak in a 12 MB `scratch` image — but lacks `node:http` and requires a custom `node:net` HTTP server rewrite, with ~10× lower throughput due to QuickJS having no JIT.)
+| Runtime                                | Image size | Idle RSS (anon)       | Peak cgroup | Settled RSS (anon)    | 500-req mixed burst       |
+|----------------------------------------|-----------:|----------------------:|------------:|----------------------:|--------------------------:|
+| Node.js 24 (`node:24-alpine`)          | 196 MB     | 67.6 MiB (16.1 MiB)   | 231.3 MiB   | 70.6 MiB (17.2 MiB)   | 119 req/s (p95: 220 ms)   |
+| Bun 1.5 JIT (`oven/bun:alpine`)        | 166 MB     | 39.4 MiB (8.1 MiB)    | 142.8 MiB   | 69.4 MiB (32.0 MiB)   | 130 req/s (p95: 169 ms)   |
+| Bun 1.5 AOT (`--trim`, `npm:yaml`)     | 57.6 MB    | 25.8 MiB (2.7 MiB)    | 66.8 MiB    | 32.3 MiB (5.9 MiB)    | 169 req/s (p95: 118 ms)   |
+| **Bun 1.5 AOT (`--trim`, `Bun.YAML`)** | **53.6 MB**| **25.0 MiB (2.7 MiB)**| **53.4 MiB**| **33.5 MiB (7.9 MiB)**| **1,212 req/s (p95: 15 ms)** |
+| Porffor `alpha 30` (JS→C, `npm:yaml`)  | **16.4 MB**| **9.4 MiB (1.8 MiB)** | **24.9 MiB**| **17.3 MiB (9.6 MiB)**| 48 req/s (p95: 311 ms)    |
+| AWS LLRT v0.10 (QuickJS, rewrite)      | **12.1 MB**| 9.5 MiB (3.1 MiB)     | 25.1 MiB    | 22.4 MiB (15.1 MiB)   | 17 req/s (p95: 1,120 ms)  |
+
+### What actually moved the needle (and what to watch out for)
+
+1. **Native built-ins beat pure-JS npm parsers by an order of magnitude.** Swapping the `yaml` npm package (73 modules) for Bun's built-in Zig `Bun.YAML` jumped mixed throughput **7.2×** (169 → **1,212 req/s**), cut 14-file YAML parse+stringify from **27 ms → 3.3 ms**, and dropped peak cgroup RAM from 67 → **53 MiB** — with zero runtime dependencies. Whenever a hot path parses YAML/JSON/SQL/crypto/compression, prefer native runtime APIs (`Bun.YAML`, `Bun.sql`, `bun:sqlite`, `Bun.hash`, `Bun.gzipSync`) over pure-JS npm libraries.
+2. **AOT compilation (`bun compile --trim`) kills the JIT memory tax.** Stripping the JIT and unused runtime APIs cuts idle anonymous heap from **16.1 → 2.7 MiB (-83%)**, peak RAM from **231 → 53 MiB (-77%)**, and image size from **196 → 54 MB (-73%)** while keeping full Node/npm compatibility. *(Caveat: `--aot` and `--trim` are still marked experimental in Bun 1.5, and built-in prototypes are read-only.)*
+3. **Know the architectural floor of each alternative:**
+   - **Bun AOT** keeps JavaScriptCore's object model, mature GC, and Zig/C++ Node runtime — so it bottoms out around ~40 MiB binary / ~25 MiB idle RSS, but delivers **8–10k req/s** on pure HTTP/JSON and production-grade compatibility.
+   - **Porffor** (JS → C → `clang` with `libuv`/`uWebSockets`) is genuinely promising — it compiled this app unmodified to a **4.2 MiB binary** (**1.8 MiB idle anon RAM**, **3.3–4.7k req/s** on pure HTTP/JSON), though dynamic npm JS (`yaml`) is ~3.5× slower, C builds take ~77s, and it's still early alpha with no C FFI.
+   - **AWS LLRT** (QuickJS bytecode + Rust) has tiny RAM/image size (**12 MB `scratch`**) but lacks `node:http`, requires bespoke rewrites, and has no JIT (~10× slower on pure-JS compute).
+4. **Bottom line:** Staying in TypeScript is now a completely legitimate choice for fast, low-RAM microservices — **Bun 1.5 AOT + native built-ins** gets you surprisingly close to Go-class speed and ~50 MiB peak RAM without leaving JS/TS. Only drop down to Go/Rust (or Porffor once it matures) when you specifically need <10 MiB total RSS or <15 MB images.
 
 ## License
 

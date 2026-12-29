@@ -15,7 +15,11 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import fs from "node:fs";
 import path from "node:path";
-import YAML from "yaml";
+
+function stringifyYaml(value: unknown): string {
+  const out = Bun.YAML.stringify(value, null, 2);
+  return out.endsWith("\n") ? out : `${out}\n`;
+}
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -115,7 +119,7 @@ function isRuleGroup(value: unknown): value is RuleGroup {
 }
 
 function parseRuleFile(raw: string): RuleGroup[] {
-  const doc: unknown = YAML.parse(raw);
+  const doc: unknown = Bun.YAML.parse(raw);
   if (typeof doc !== "object" || doc === null) return [];
   const groups = (doc as RuleFileDoc).groups;
   return Array.isArray(groups) ? groups.filter(isRuleGroup) : [];
@@ -134,7 +138,7 @@ function writeGroups(namespace: string, groups: RuleGroup[]): void {
     if (fs.existsSync(file)) fs.unlinkSync(file);
   } else {
     const tmp = `${file}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, YAML.stringify({ groups }), "utf8");
+    fs.writeFileSync(tmp, stringifyYaml({ groups }), "utf8");
     fs.renameSync(tmp, file);
   }
 }
@@ -158,11 +162,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function readAlertmanagerConfig(filePath: string): string {
-  if (!fs.existsSync(filePath)) return YAML.stringify({});
+  if (!fs.existsSync(filePath)) return stringifyYaml({});
   const raw = fs.readFileSync(filePath, "utf8");
-  if (raw.trim().length === 0) return YAML.stringify({});
-  const parsed: unknown = YAML.parse(raw);
-  return parsed === null || parsed === undefined ? YAML.stringify({}) : raw;
+  if (raw.trim().length === 0) return stringifyYaml({});
+  const parsed: unknown = Bun.YAML.parse(raw);
+  return parsed === null || parsed === undefined ? stringifyYaml({}) : raw;
 }
 
 function writeAlertmanagerConfig(filePath: string, content: string): void {
@@ -229,7 +233,7 @@ function send(
 // GET /config/v1/rules
 function handleListNamespaces(_req: IncomingMessage, res: ServerResponse): void {
   const result = readAllNamespaces();
-  const payload = YAML.stringify(result);
+  const payload = stringifyYaml(result);
   dbg(`[ruler] LIST namespaces → 200, body:\n${payload}`);
   send(res, 200, payload, "text/yaml");
 }
@@ -237,7 +241,7 @@ function handleListNamespaces(_req: IncomingMessage, res: ServerResponse): void 
 // GET /config/v1/rules/:namespace
 function handleListGroups(_req: IncomingMessage, res: ServerResponse, namespace: string): void {
   const groups: RuleGroup[] = readGroups(namespace).map((g) => ({ rules: [], ...g }));
-  const payload = YAML.stringify({ groups });
+  const payload = stringifyYaml({ groups });
   dbg(`[ruler] LIST groups ns=${namespace} → 200 (${groups.length} groups)`);
   send(res, 200, payload, "text/yaml");
 }
@@ -251,7 +255,7 @@ function handleGetGroup(
 ): void {
   const group: RuleGroup =
     readGroups(namespace).find((g) => g.name === groupName) ?? { name: groupName, rules: [] };
-  const payload = YAML.stringify(group);
+  const payload = stringifyYaml(group);
   dbg(`[ruler] GET group ns=${namespace} group=${groupName}`);
   send(res, 200, payload, "text/yaml");
 }
@@ -264,7 +268,7 @@ async function handleSetGroup(
 ): Promise<void> {
   const body = await readBody(req);
   dbg(`[ruler] SET group ns=${namespace} body:\n${body}`);
-  const incoming: unknown = YAML.parse(body);
+  const incoming: unknown = Bun.YAML.parse(body);
   if (!isRuleGroup(incoming)) return send(res, 400, { error: "missing group name" });
 
   const groups = readGroups(namespace);
@@ -308,7 +312,7 @@ function handleGetAlertmanagerConfig(
   res: ServerResponse,
   am: AlertmanagerTarget,
 ): void {
-  const payload = YAML.stringify({
+  const payload = stringifyYaml({
     alertmanager_config: readAlertmanagerConfig(am.configPath),
     template_files: {},
   });
@@ -327,7 +331,7 @@ async function handleSetAlertmanagerConfig(
 
   let incoming: unknown;
   try {
-    incoming = YAML.parse(body);
+    incoming = Bun.YAML.parse(body);
   } catch {
     return send(res, 400, { error: "invalid YAML" });
   }
@@ -338,7 +342,7 @@ async function handleSetAlertmanagerConfig(
 
   let parsedConfig: unknown;
   try {
-    parsedConfig = YAML.parse(incoming.alertmanager_config);
+    parsedConfig = Bun.YAML.parse(incoming.alertmanager_config);
   } catch {
     return send(res, 400, { error: "invalid alertmanager_config YAML" });
   }
@@ -355,7 +359,7 @@ async function handleSetAlertmanagerConfig(
     );
   }
 
-  writeAlertmanagerConfig(am.configPath, YAML.stringify(parsedConfig ?? {}));
+  writeAlertmanagerConfig(am.configPath, stringifyYaml(parsedConfig ?? {}));
   reloadUpstream(am);
   dbg(`[alertmanager] SET config → 201`);
   send(res, 201, {});
@@ -368,7 +372,7 @@ function handleDeleteAlertmanagerConfig(
   am: AlertmanagerTarget,
 ): void {
   dbg(`[alertmanager] DELETE config`);
-  writeAlertmanagerConfig(am.configPath, YAML.stringify({}));
+  writeAlertmanagerConfig(am.configPath, stringifyYaml({}));
   reloadUpstream(am);
   send(res, 200, {});
 }
