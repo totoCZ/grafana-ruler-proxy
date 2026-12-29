@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// grafana-ruler-proxy — TypeScript / Bun edition
+// grafana-ruler-proxy — Native Bun edition (Bun.serve, fetch, Bun.file, Bun.write, Bun.YAML)
 //
 // ENV VARS:
 //   PORT                     (default: 8080)
@@ -11,15 +11,7 @@
 //                            when ALERTMANAGER_URL is set)
 //   DEBUG                    set to 1 or pass --debug for verbose request logging
 
-import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import https from "node:https";
-import fs from "node:fs";
-import path from "node:path";
-
-function stringifyYaml(value: unknown): string {
-  const out = Bun.YAML.stringify(value, null, 2);
-  return out.endsWith("\n") ? out : `${out}\n`;
-}
+import { rename } from "node:fs/promises";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -58,8 +50,7 @@ interface BuildinfoResponse {
 
 interface UpstreamTarget {
   url: URL;
-  lib: typeof http | typeof https;
-  port: string | number;
+  basePath: string;
   label: string;
 }
 
@@ -71,7 +62,7 @@ interface AlertmanagerTarget extends UpstreamTarget {
 
 const PORT: number = parseInt(process.env.PORT || "8080", 10);
 const PROMETHEUS_URL: string | undefined = process.env.PROMETHEUS_URL;
-const RULES_DIR: string = process.env.RULES_DIR || "/rules";
+const RULES_DIR: string = (process.env.RULES_DIR || "/rules").replace(/\/+$/, "") || "/";
 const ALERTMANAGER_URL: string | undefined = process.env.ALERTMANAGER_URL;
 const ALERTMANAGER_CONFIG_PATH: string | undefined = process.env.ALERTMANAGER_CONFIG_PATH;
 const DEBUG: boolean = process.env.DEBUG === "1" || process.argv.includes("--debug");
@@ -82,8 +73,7 @@ function makeUpstream(rawUrl: string, label: string): UpstreamTarget {
   const url = new URL(rawUrl);
   return {
     url,
-    lib: url.protocol === "https:" ? https : http,
-    port: url.port || (url.protocol === "https:" ? 443 : 80),
+    basePath: url.pathname.replace(/\/+$/, ""),
     label,
   };
 }
@@ -101,12 +91,36 @@ const ALERTMANAGER: AlertmanagerTarget | undefined = ALERTMANAGER_URL
     }
   : undefined;
 
+const YAML_GLOB = new Bun.Glob("*.yml");
+
+// ── YAML & Response helpers ───────────────────────────────────────────────────
+
+function stringifyYaml(value: unknown): string {
+  const out = Bun.YAML.stringify(value, null, 2);
+  return out.endsWith("\n") ? out : `${out}\n`;
+}
+
+function yamlResponse(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: { "Content-Type": "text/yaml" },
+  });
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return Response.json(body, { status });
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 // ── Namespace ↔ file helpers ──────────────────────────────────────────────────
 
 function namespaceFile(namespace: string): string {
   // Sanitize to safe filename; prevent path traversal
   const safe = namespace.replace(/[^a-zA-Z0-9._-]/g, "_");
-  return path.join(RULES_DIR, `${safe}.yml`);
+  return `${RULES_DIR}/${safe}.yml`;
 }
 
 function isRuleGroup(value: unknown): value is RuleGroup {
@@ -125,31 +139,45 @@ function parseRuleFile(raw: string): RuleGroup[] {
   return Array.isArray(groups) ? groups.filter(isRuleGroup) : [];
 }
 
-function readGroups(namespace: string): RuleGroup[] {
-  const file = namespaceFile(namespace);
-  if (!fs.existsSync(file)) return [];
-  return parseRuleFile(fs.readFileSync(file, "utf8"));
+async function readGroups(namespace: string): Promise<RuleGroup[]> {
+  const file = Bun.file(namespaceFile(namespace));
+  if (!(await file.exists())) return [];
+  return parseRuleFile(await file.text());
 }
 
-function writeGroups(namespace: string, groups: RuleGroup[]): void {
-  if (!fs.existsSync(RULES_DIR)) fs.mkdirSync(RULES_DIR, { recursive: true });
-  const file = namespaceFile(namespace);
+async function writeGroups(namespace: string, groups: RuleGroup[]): Promise<void> {
+  const filePath = namespaceFile(namespace);
+  const file = Bun.file(filePath);
   if (groups.length === 0) {
-    if (fs.existsSync(file)) fs.unlinkSync(file);
+    if (await file.exists()) await file.delete();
   } else {
-    const tmp = `${file}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, stringifyYaml({ groups }), "utf8");
-    fs.renameSync(tmp, file);
+    const tmp = `${filePath}.tmp.${process.pid}`;
+    await Bun.write(tmp, stringifyYaml({ groups }));
+    await rename(tmp, filePath);
   }
 }
 
-function readAllNamespaces(): Record<string, RuleGroup[]> {
-  if (!fs.existsSync(RULES_DIR)) return {};
+async function readAllNamespaces(): Promise<Record<string, RuleGroup[]>> {
+  const files: string[] = [];
+  try {
+    for await (const f of YAML_GLOB.scan({ cwd: RULES_DIR })) {
+      files.push(f);
+    }
+  } catch (err: unknown) {
+    if ((err as { code?: string })?.code === "ENOENT") return {};
+    throw err;
+  }
+
+  const entries = await Promise.all(
+    files.map(async (f): Promise<[string, RuleGroup[]]> => {
+      const ns = f.slice(0, -4);
+      const groups = parseRuleFile(await Bun.file(`${RULES_DIR}/${f}`).text());
+      return [ns, groups];
+    }),
+  );
+
   const result: Record<string, RuleGroup[]> = {};
-  for (const f of fs.readdirSync(RULES_DIR)) {
-    if (!f.endsWith(".yml")) continue;
-    const ns = f.slice(0, -4);
-    const groups = parseRuleFile(fs.readFileSync(path.join(RULES_DIR, f), "utf8"));
+  for (const [ns, groups] of entries) {
     if (groups.length > 0) result[ns] = groups;
   }
   return result;
@@ -161,194 +189,143 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readAlertmanagerConfig(filePath: string): string {
-  if (!fs.existsSync(filePath)) return stringifyYaml({});
-  const raw = fs.readFileSync(filePath, "utf8");
+async function readAlertmanagerConfig(filePath: string): Promise<string> {
+  const file = Bun.file(filePath);
+  if (!(await file.exists())) return stringifyYaml({});
+  const raw = await file.text();
   if (raw.trim().length === 0) return stringifyYaml({});
   const parsed: unknown = Bun.YAML.parse(raw);
   return parsed === null || parsed === undefined ? stringifyYaml({}) : raw;
 }
 
-function writeAlertmanagerConfig(filePath: string, content: string): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+async function writeAlertmanagerConfig(filePath: string, content: string): Promise<void> {
   const tmp = `${filePath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, content, "utf8");
-  fs.renameSync(tmp, filePath);
+  await Bun.write(tmp, content);
+  await rename(tmp, filePath);
 }
 
 // ── Upstream helpers ──────────────────────────────────────────────────────────
 
-function joinUpstreamPath(baseUrl: URL, strippedPath: string, query: string): string {
-  const basePath = baseUrl.pathname.replace(/\/+$/, "");
-  const suffix = strippedPath.startsWith("/") ? strippedPath : `/${strippedPath}`;
-  return `${basePath}${suffix}${query}`;
+function buildUpstreamUrl(target: UpstreamTarget, pathname: string, search: string): string {
+  const suffix = pathname.startsWith("/") ? pathname : `/${pathname}`;
+  return `${target.url.origin}${target.basePath}${suffix}${search}`;
 }
 
 function reloadUpstream(target: UpstreamTarget): void {
-  const targetPath = joinUpstreamPath(target.url, "/-/reload", "");
-  const req = target.lib.request(
-    {
-      protocol: target.url.protocol,
-      hostname: target.url.hostname,
-      port: target.port,
-      method: "POST",
-      path: targetPath,
-    },
-    (res) => {
-      res.resume();
-      console.log(`[reload] ${target.label} responded ${res.statusCode}`);
-    },
-  );
-  req.on("error", (e: Error) => console.error(`[reload] ${target.label} failed:`, e.message));
-  req.end();
-}
-
-// ── Request helpers ───────────────────────────────────────────────────────────
-
-function readBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer | string) => {
-      chunks.push(typeof c === "string" ? Buffer.from(c) : c);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
-  });
-}
-
-function send(
-  res: ServerResponse,
-  status: number,
-  body: unknown,
-  contentType = "application/json",
-): void {
-  const payload = typeof body === "string" ? body : JSON.stringify(body);
-  res.writeHead(status, { "Content-Type": contentType });
-  res.end(payload);
+  const url = buildUpstreamUrl(target, "/-/reload", "");
+  fetch(url, { method: "POST" })
+    .then((res) => {
+      console.log(`[reload] ${target.label} responded ${res.status}`);
+      return res.body?.cancel();
+    })
+    .catch((e: unknown) => console.error(`[reload] ${target.label} failed:`, errorMessage(e)));
 }
 
 // ── Ruler API handlers ────────────────────────────────────────────────────────
 
 // GET /config/v1/rules
-function handleListNamespaces(_req: IncomingMessage, res: ServerResponse): void {
-  const result = readAllNamespaces();
+async function handleListNamespaces(): Promise<Response> {
+  const result = await readAllNamespaces();
   const payload = stringifyYaml(result);
   dbg(`[ruler] LIST namespaces → 200, body:\n${payload}`);
-  send(res, 200, payload, "text/yaml");
+  return yamlResponse(payload, 200);
 }
 
 // GET /config/v1/rules/:namespace
-function handleListGroups(_req: IncomingMessage, res: ServerResponse, namespace: string): void {
-  const groups: RuleGroup[] = readGroups(namespace).map((g) => ({ rules: [], ...g }));
+async function handleListGroups(namespace: string): Promise<Response> {
+  const groups: RuleGroup[] = (await readGroups(namespace)).map((g) => ({ rules: [], ...g }));
   const payload = stringifyYaml({ groups });
   dbg(`[ruler] LIST groups ns=${namespace} → 200 (${groups.length} groups)`);
-  send(res, 200, payload, "text/yaml");
+  return yamlResponse(payload, 200);
 }
 
 // GET /config/v1/rules/:namespace/:groupName
-function handleGetGroup(
-  _req: IncomingMessage,
-  res: ServerResponse,
-  namespace: string,
-  groupName: string,
-): void {
+async function handleGetGroup(namespace: string, groupName: string): Promise<Response> {
   const group: RuleGroup =
-    readGroups(namespace).find((g) => g.name === groupName) ?? { name: groupName, rules: [] };
+    (await readGroups(namespace)).find((g) => g.name === groupName) ?? {
+      name: groupName,
+      rules: [],
+    };
   const payload = stringifyYaml(group);
   dbg(`[ruler] GET group ns=${namespace} group=${groupName}`);
-  send(res, 200, payload, "text/yaml");
+  return yamlResponse(payload, 200);
 }
 
 // POST /config/v1/rules/:namespace
-async function handleSetGroup(
-  req: IncomingMessage,
-  res: ServerResponse,
-  namespace: string,
-): Promise<void> {
-  const body = await readBody(req);
+async function handleSetGroup(req: Request, namespace: string): Promise<Response> {
+  const body = await req.text();
   dbg(`[ruler] SET group ns=${namespace} body:\n${body}`);
   const incoming: unknown = Bun.YAML.parse(body);
-  if (!isRuleGroup(incoming)) return send(res, 400, { error: "missing group name" });
+  if (!isRuleGroup(incoming)) return jsonResponse({ error: "missing group name" }, 400);
 
-  const groups = readGroups(namespace);
+  const groups = await readGroups(namespace);
   const idx = groups.findIndex((g) => g.name === incoming.name);
   if (idx >= 0) groups[idx] = incoming;
   else groups.push(incoming);
-  writeGroups(namespace, groups);
+  await writeGroups(namespace, groups);
 
   reloadUpstream(PROMETHEUS);
   dbg(`[ruler] SET group ns=${namespace} group=${incoming.name} → 202`);
-  send(res, 202, {});
+  return jsonResponse({}, 202);
 }
 
 // DELETE /config/v1/rules/:namespace/:groupName
-function handleDeleteGroup(
-  _req: IncomingMessage,
-  res: ServerResponse,
-  namespace: string,
-  groupName: string,
-): void {
+async function handleDeleteGroup(namespace: string, groupName: string): Promise<Response> {
   dbg(`[ruler] DELETE group ns=${namespace} group=${groupName}`);
-  const groups = readGroups(namespace).filter((g) => g.name !== groupName);
-  writeGroups(namespace, groups);
+  const groups = (await readGroups(namespace)).filter((g) => g.name !== groupName);
+  await writeGroups(namespace, groups);
   reloadUpstream(PROMETHEUS);
-  send(res, 202, {});
+  return jsonResponse({}, 202);
 }
 
 // DELETE /config/v1/rules/:namespace
-function handleDeleteNamespace(_req: IncomingMessage, res: ServerResponse, namespace: string): void {
+async function handleDeleteNamespace(namespace: string): Promise<Response> {
   dbg(`[ruler] DELETE namespace ns=${namespace}`);
-  writeGroups(namespace, []);
+  await writeGroups(namespace, []);
   reloadUpstream(PROMETHEUS);
-  send(res, 202, {});
+  return jsonResponse({}, 202);
 }
 
 // ── Alertmanager config API handlers ──────────────────────────────────────────
 
 // GET /api/v1/alerts
-function handleGetAlertmanagerConfig(
-  _req: IncomingMessage,
-  res: ServerResponse,
-  am: AlertmanagerTarget,
-): void {
+async function handleGetAlertmanagerConfig(am: AlertmanagerTarget): Promise<Response> {
   const payload = stringifyYaml({
-    alertmanager_config: readAlertmanagerConfig(am.configPath),
+    alertmanager_config: await readAlertmanagerConfig(am.configPath),
     template_files: {},
   });
   dbg(`[alertmanager] GET config → 200`);
-  send(res, 200, payload, "text/yaml");
+  return yamlResponse(payload, 200);
 }
 
 // POST /api/v1/alerts
 async function handleSetAlertmanagerConfig(
-  req: IncomingMessage,
-  res: ServerResponse,
+  req: Request,
   am: AlertmanagerTarget,
-): Promise<void> {
-  const body = await readBody(req);
+): Promise<Response> {
+  const body = await req.text();
   dbg(`[alertmanager] SET config body:\n${body}`);
 
   let incoming: unknown;
   try {
     incoming = Bun.YAML.parse(body);
   } catch {
-    return send(res, 400, { error: "invalid YAML" });
+    return jsonResponse({ error: "invalid YAML" }, 400);
   }
 
   if (!isRecord(incoming) || typeof incoming.alertmanager_config !== "string") {
-    return send(res, 400, { error: "missing alertmanager_config" });
+    return jsonResponse({ error: "missing alertmanager_config" }, 400);
   }
 
   let parsedConfig: unknown;
   try {
     parsedConfig = Bun.YAML.parse(incoming.alertmanager_config);
   } catch {
-    return send(res, 400, { error: "invalid alertmanager_config YAML" });
+    return jsonResponse({ error: "invalid alertmanager_config YAML" }, 400);
   }
 
   if (parsedConfig !== null && parsedConfig !== undefined && !isRecord(parsedConfig)) {
-    return send(res, 400, { error: "alertmanager_config must be a YAML mapping" });
+    return jsonResponse({ error: "alertmanager_config must be a YAML mapping" }, 400);
   }
 
   // Matches upstream behavior: template_files are accepted as raw strings (not
@@ -359,98 +336,104 @@ async function handleSetAlertmanagerConfig(
     );
   }
 
-  writeAlertmanagerConfig(am.configPath, stringifyYaml(parsedConfig ?? {}));
+  await writeAlertmanagerConfig(am.configPath, stringifyYaml(parsedConfig ?? {}));
   reloadUpstream(am);
   dbg(`[alertmanager] SET config → 201`);
-  send(res, 201, {});
+  return jsonResponse({}, 201);
 }
 
 // DELETE /api/v1/alerts
-function handleDeleteAlertmanagerConfig(
-  _req: IncomingMessage,
-  res: ServerResponse,
-  am: AlertmanagerTarget,
-): void {
+async function handleDeleteAlertmanagerConfig(am: AlertmanagerTarget): Promise<Response> {
   dbg(`[alertmanager] DELETE config`);
-  writeAlertmanagerConfig(am.configPath, stringifyYaml({}));
+  await writeAlertmanagerConfig(am.configPath, stringifyYaml({}));
   reloadUpstream(am);
-  send(res, 200, {});
+  return jsonResponse({}, 200);
 }
 
 // ── Proxy + upstream response patches ────────────────────────────────────────
 
-function proxyRequest(
-  req: IncomingMessage,
-  res: ServerResponse,
+const HOP_BY_HOP = [
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+];
+
+async function proxyRequest(
+  req: Request,
   target: UpstreamTarget,
-  targetPath: string = req.url ?? "/",
-): void {
-  const headers = { ...req.headers, host: target.url.host };
-  const proxyReq = target.lib.request(
-    {
-      protocol: target.url.protocol,
-      hostname: target.url.hostname,
-      port: target.port,
+  pathname: string,
+  search: string,
+): Promise<Response> {
+  const targetUrl = buildUpstreamUrl(target, pathname, search);
+  const headers = new Headers(req.headers);
+  headers.set("host", target.url.host);
+  for (const h of HOP_BY_HOP) headers.delete(h);
+
+  const hasBody = req.method !== "GET" && req.method !== "HEAD";
+  try {
+    const upstream = await fetch(targetUrl, {
       method: req.method,
-      path: targetPath,
       headers,
-    },
-    (proxyRes) => {
-      dbg(`[proxy:${target.label}] upstream ${proxyRes.statusCode} ← ${req.method} ${targetPath}`);
-      res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
-      proxyRes.pipe(res);
-    },
-  );
+      body: hasBody ? req.body : undefined,
+      decompress: false,
+      redirect: "manual",
+    });
+    dbg(`[proxy:${target.label}] upstream ${upstream.status} ← ${req.method} ${pathname}${search}`);
 
-  proxyReq.on("error", (err: Error) => {
-    console.error(`[proxy:${target.label}] error for ${req.method} ${targetPath}: ${err.message}`);
-    if (!res.headersSent) send(res, 502, { error: "upstream error" });
-    else res.destroy();
-  });
+    const respHeaders = new Headers(upstream.headers);
+    for (const h of HOP_BY_HOP) respHeaders.delete(h);
 
-  req.on("aborted", () => proxyReq.destroy());
-  req.pipe(proxyReq);
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: respHeaders,
+    });
+  } catch (err: unknown) {
+    console.error(`[proxy:${target.label}] error for ${req.method} ${targetUrl}: ${errorMessage(err)}`);
+    return jsonResponse({ error: "upstream error" }, 502);
+  }
 }
 
 // Rewrite the `file` field in /api/v1/rules groups from filesystem paths
 // (e.g. /rules/prometheus.yml) to bare namespace names (e.g. prometheus),
 // so Grafana can reconcile ruler config namespaces with evaluation results.
-function patchRulesResponse(_req: IncomingMessage, res: ServerResponse): void {
-  const url = new URL("/api/v1/rules", PROMETHEUS.url);
-  PROMETHEUS.lib.get(url, (upstream) => {
-    readBody(upstream)
-      .then((raw) => {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          return send(res, 200, raw, "application/json");
-        }
-        const json =
-          typeof parsed === "object" && parsed !== null
-            ? (parsed as PrometheusRulesResponse)
-            : undefined;
-        const groups = json?.data?.groups;
-        if (Array.isArray(groups)) {
-          const prefix = `${RULES_DIR}/`;
-          for (const g of groups) {
-            if (typeof g.file === "string" && g.file.startsWith(prefix) && g.file.endsWith(".yml")) {
-              g.file = g.file.slice(prefix.length, -4);
-            }
-          }
-        }
-        dbg(`[rules] patched ${Array.isArray(groups) ? groups.length : 0} groups`);
-        send(res, upstream.statusCode ?? 200, json ?? raw);
-      })
-      .catch((e: unknown) => {
-        const msg = e instanceof Error ? e.message : String(e);
-        console.error("[rules] read error:", msg);
-        send(res, 502, { error: "upstream error" });
+async function patchRulesResponse(): Promise<Response> {
+  const url = buildUpstreamUrl(PROMETHEUS, "/api/v1/rules", "");
+  try {
+    const upstream = await fetch(url);
+    const raw = await upstream.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return new Response(raw, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
       });
-  }).on("error", (e: Error) => {
-    console.error("[rules] upstream error:", e.message);
-    send(res, 502, { error: "upstream error" });
-  });
+    }
+    const json =
+      typeof parsed === "object" && parsed !== null
+        ? (parsed as PrometheusRulesResponse)
+        : undefined;
+    const groups = json?.data?.groups;
+    if (Array.isArray(groups)) {
+      const prefix = `${RULES_DIR}/`;
+      for (const g of groups) {
+        if (typeof g.file === "string" && g.file.startsWith(prefix) && g.file.endsWith(".yml")) {
+          g.file = g.file.slice(prefix.length, -4);
+        }
+      }
+    }
+    dbg(`[rules] patched ${Array.isArray(groups) ? groups.length : 0} groups`);
+    return jsonResponse(json ?? raw, upstream.status || 200);
+  } catch (e: unknown) {
+    console.error("[rules] upstream error:", errorMessage(e));
+    return jsonResponse({ error: "upstream error" }, 502);
+  }
 }
 
 function fallbackBuildinfo(): BuildinfoResponse {
@@ -466,118 +449,103 @@ function fallbackBuildinfo(): BuildinfoResponse {
 }
 
 // Patch buildinfo to advertise ruler (and optionally alertmanager) support.
-function patchBuildinfo(_req: IncomingMessage, res: ServerResponse): void {
-  const url = new URL("/api/v1/status/buildinfo", PROMETHEUS.url);
-  PROMETHEUS.lib.get(url, (upstream) => {
-    readBody(upstream)
-      .then((raw) => {
-        let json: BuildinfoResponse;
-        try {
-          const parsed: unknown = JSON.parse(raw);
-          json =
-            typeof parsed === "object" && parsed !== null
-              ? (parsed as BuildinfoResponse)
-              : { status: "success" };
-        } catch {
-          json = { status: "success" };
-        }
-        const data = json.data ?? {};
-        const features = data.features ?? {};
-        features.ruler_config_api = "true";
-        features.alertmanager_config_api = ALERTMANAGER ? "true" : "false";
-        data.features = features;
-        json.data = data;
-        send(res, 200, json);
-      })
-      .catch(() => send(res, 200, fallbackBuildinfo()));
-  }).on("error", () => send(res, 200, fallbackBuildinfo()));
+async function patchBuildinfo(): Promise<Response> {
+  const url = buildUpstreamUrl(PROMETHEUS, "/api/v1/status/buildinfo", "");
+  try {
+    const upstream = await fetch(url);
+    const raw = await upstream.text();
+    let json: BuildinfoResponse;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      json =
+        typeof parsed === "object" && parsed !== null
+          ? (parsed as BuildinfoResponse)
+          : { status: "success" };
+    } catch {
+      json = { status: "success" };
+    }
+    const data = json.data ?? {};
+    const features = data.features ?? {};
+    features.ruler_config_api = "true";
+    features.alertmanager_config_api = ALERTMANAGER ? "true" : "false";
+    data.features = features;
+    json.data = data;
+    return jsonResponse(json, 200);
+  } catch {
+    return jsonResponse(fallbackBuildinfo(), 200);
+  }
 }
 
-// ── Router ────────────────────────────────────────────────────────────────────
+// ── Server & Routes ───────────────────────────────────────────────────────────
 
-const RULER_RE = /^\/config\/v1\/rules(\/([^/?]*)(?:\/([^/?]*))?)?(?:\?.*)?$/;
+function withErrorHandling(tag: string, fn: () => Promise<Response>): Promise<Response> {
+  return fn().catch((err: unknown) => {
+    console.error(`[${tag}]`, err);
+    return jsonResponse({ error: errorMessage(err) }, 500);
+  });
+}
 
-const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
-  const method = req.method ?? "GET";
-  const url = req.url ?? "/";
-  const qIdx = url.indexOf("?");
-  const pathname = qIdx >= 0 ? url.slice(0, qIdx) : url;
-  const query = qIdx >= 0 ? url.slice(qIdx) : "";
+const server = Bun.serve({
+  port: PORT,
+  hostname: "::",
+  idleTimeout: 120,
+  routes: {
+    "/api/v1/status/buildinfo": {
+      GET: () => patchBuildinfo(),
+    },
+    "/api/v1/rules": {
+      GET: () => patchRulesResponse(),
+    },
+    "/config/v1/rules": {
+      GET: () => withErrorHandling("ruler", () => handleListNamespaces()),
+    },
+    "/config/v1/rules/:namespace": {
+      GET: (req) => withErrorHandling("ruler", () => handleListGroups(req.params.namespace)),
+      POST: (req) => withErrorHandling("ruler", () => handleSetGroup(req, req.params.namespace)),
+      DELETE: (req) => withErrorHandling("ruler", () => handleDeleteNamespace(req.params.namespace)),
+    },
+    "/config/v1/rules/:namespace/:groupName": {
+      GET: (req) =>
+        withErrorHandling("ruler", () => handleGetGroup(req.params.namespace, req.params.groupName)),
+      DELETE: (req) =>
+        withErrorHandling("ruler", () =>
+          handleDeleteGroup(req.params.namespace, req.params.groupName),
+        ),
+    },
+    "/api/v1/alerts": {
+      GET: (req) =>
+        ALERTMANAGER
+          ? withErrorHandling("alertmanager", () => handleGetAlertmanagerConfig(ALERTMANAGER))
+          : proxyRequest(req, PROMETHEUS, "/api/v1/alerts", new URL(req.url).search),
+      POST: (req) =>
+        ALERTMANAGER
+          ? withErrorHandling("alertmanager", () => handleSetAlertmanagerConfig(req, ALERTMANAGER))
+          : proxyRequest(req, PROMETHEUS, "/api/v1/alerts", new URL(req.url).search),
+      DELETE: (req) =>
+        ALERTMANAGER
+          ? withErrorHandling("alertmanager", () => handleDeleteAlertmanagerConfig(ALERTMANAGER))
+          : proxyRequest(req, PROMETHEUS, "/api/v1/alerts", new URL(req.url).search),
+    },
+  },
+  fetch(req: Request): Promise<Response> {
+    const u = new URL(req.url);
+    dbg(`[req] ${req.method} ${u.pathname}${u.search}`);
 
-  dbg(`[req] ${method} ${url}`);
-
-  if (ALERTMANAGER) {
-    if (pathname === "/api/v1/alerts") {
-      try {
-        if (method === "GET") return handleGetAlertmanagerConfig(req, res, ALERTMANAGER);
-        if (method === "POST") return await handleSetAlertmanagerConfig(req, res, ALERTMANAGER);
-        if (method === "DELETE") return handleDeleteAlertmanagerConfig(req, res, ALERTMANAGER);
-      } catch (err: unknown) {
-        console.error("[alertmanager]", err);
-        const message = err instanceof Error ? err.message : String(err);
-        return send(res, 500, { error: message });
-      }
+    if (ALERTMANAGER && (u.pathname === "/alertmanager" || u.pathname.startsWith("/alertmanager/"))) {
+      const strippedPath = u.pathname.slice("/alertmanager".length) || "/";
+      dbg(`[proxy:Alertmanager] forwarding ${req.method} ${u.pathname}${u.search} → ${ALERTMANAGER.url.href}`);
+      return proxyRequest(req, ALERTMANAGER, strippedPath, u.search);
     }
 
-    if (pathname === "/alertmanager" || pathname.startsWith("/alertmanager/")) {
-      const strippedPath = pathname.slice("/alertmanager".length) || "/";
-      const targetPath = joinUpstreamPath(ALERTMANAGER.url, strippedPath, query);
-      dbg(`[proxy:Alertmanager] forwarding ${method} ${url} → ${ALERTMANAGER.url.href}`);
-      return proxyRequest(req, res, ALERTMANAGER, targetPath);
-    }
-  }
-
-  if (method === "GET" && pathname === "/api/v1/status/buildinfo") {
-    return patchBuildinfo(req, res);
-  }
-
-  if (method === "GET" && pathname === "/api/v1/rules") {
-    return patchRulesResponse(req, res);
-  }
-
-  const m = url.match(RULER_RE);
-  if (m) {
-    let namespace: string | undefined;
-    let groupName: string | undefined;
-    try {
-      namespace = m[2] ? decodeURIComponent(m[2]) : undefined;
-      groupName = m[3] ? decodeURIComponent(m[3]) : undefined;
-    } catch {
-      return send(res, 400, { error: "malformed path encoding" });
-    }
-    dbg(`[ruler] matched: namespace=${namespace} group=${groupName}`);
-    try {
-      if (method === "GET" && !namespace) return handleListNamespaces(req, res);
-      if (method === "GET" && namespace && !groupName) return handleListGroups(req, res, namespace);
-      if (method === "GET" && namespace && groupName) {
-        return handleGetGroup(req, res, namespace, groupName);
-      }
-      if (method === "POST" && namespace && !groupName) {
-        return await handleSetGroup(req, res, namespace);
-      }
-      if (method === "DELETE" && namespace && groupName) {
-        return handleDeleteGroup(req, res, namespace, groupName);
-      }
-      if (method === "DELETE" && namespace && !groupName) {
-        return handleDeleteNamespace(req, res, namespace);
-      }
-    } catch (err: unknown) {
-      console.error("[ruler]", err);
-      const message = err instanceof Error ? err.message : String(err);
-      return send(res, 500, { error: message });
-    }
-  }
-
-  dbg(`[proxy:Prometheus] forwarding ${method} ${url} → ${PROMETHEUS_URL}`);
-  proxyRequest(req, res, PROMETHEUS);
+    dbg(`[proxy:Prometheus] forwarding ${req.method} ${u.pathname}${u.search} → ${PROMETHEUS_URL}`);
+    return proxyRequest(req, PROMETHEUS, u.pathname, u.search);
+  },
 });
 
-server.listen(PORT, () => {
-  console.log(`grafana-ruler-proxy listening on :${PORT}`);
-  console.log(`  → Prometheus:    ${PROMETHEUS_URL}`);
-  console.log(`  → Rules dir:     ${RULES_DIR}`);
-  if (ALERTMANAGER) {
-    console.log(`  → Alertmanager:  ${ALERTMANAGER.url.href}`);
-    console.log(`  → AM config:     ${ALERTMANAGER.configPath}`);
-  }
-});
+console.log(`grafana-ruler-proxy listening on :${server.port}`);
+console.log(`  → Prometheus:    ${PROMETHEUS_URL}`);
+console.log(`  → Rules dir:     ${RULES_DIR}`);
+if (ALERTMANAGER) {
+  console.log(`  → Alertmanager:  ${ALERTMANAGER.url.href}`);
+  console.log(`  → AM config:     ${ALERTMANAGER.configPath}`);
+}
